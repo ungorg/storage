@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"codeberg.org/ungo/storage"
+	"codeberg.org/ungo/storage/drivers/fs"
 	"codeberg.org/ungo/storage/drivers/memory"
 )
 
@@ -23,6 +24,8 @@ func main() {
 	s.GetItem(ctx, "users/1", &u)
 	fmt.Println(u.Name) // yehorovye
 
+	s.Mount("uploads", fs.New("./uploads"))
+
 	s.SetRaw(ctx, "uploads/avatar.png", []byte{0x89, 0x50, 0x4E, 0x47})
 	raw, _ := s.GetRaw(ctx, "uploads/avatar.png")
 	fmt.Println(len(raw)) // 4
@@ -31,4 +34,10 @@ func main() {
 	keys, _ := s.Keys(ctx, "users")    // ["users/1"]
 	s.Del(ctx, "users/1")
 	fmt.Println(exists, keys)
+
+	// snapshot
+	snap, _ := s.Snapshot(ctx, "")
+	fresh := storage.New(memory.New())
+	fresh.Hydrate(ctx, snap)
+
 }
