@@ -4,14 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
-var (
-	ErrNotSupported = errors.New("storage: method not supported by driver")
-	ErrKeyNotFound  = errors.New("storage: key not found")
-)
+var ErrNotSupported = errors.New("storage: method not supported by driver")
 
 type mountPoint struct {
 	base   string
@@ -39,6 +38,32 @@ func (s *Storage) Mount(base string, driver Driver) {
 	base = NormalizeKey(base)
 	mp := mountPoint{base: base, driver: driver}
 	s.mounts = append([]mountPoint{mp}, s.mounts...)
+}
+
+// Unmount removes a driver
+func (s *Storage) Unmount(base string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	base = NormalizeKey(base)
+	s.mounts = slices.DeleteFunc(s.mounts, func(m mountPoint) bool {
+		return m.base == base
+	})
+}
+
+// Dispose disposes all mounted storages to ensure there are no open-handles left
+func (s *Storage) Dispose() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, m := range s.mounts {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		m.driver.Clear(ctx, m.base)
+		cancel()
+		m.driver.Close()
+	}
+
+	s.mounts = []mountPoint{}
 }
 
 // driverFor returns the driver responsible for key and the key stripped of the mount base
@@ -113,4 +138,51 @@ func (s *Storage) Keys(ctx context.Context, base string) ([]string, error) {
 func (s *Storage) Clear(ctx context.Context, base string) error {
 	d, b := s.driverFor(base)
 	return d.Clear(ctx, b)
+}
+
+// Watch creates a listener under a base prefix
+func (s *Storage) Watch(ctx context.Context, base string) (<-chan WatchEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make(chan WatchEvent, 32)
+	var active int
+
+	for _, mp := range s.mounts {
+		if base != "" && !strings.HasPrefix(mp.base, base) && !strings.HasPrefix(base, mp.base) {
+			continue
+		}
+
+		ch, err := mp.driver.Watch(ctx)
+		if err != nil {
+			if errors.Is(err, ErrNotSupported) {
+				continue
+			}
+			close(out)
+			return nil, err
+		}
+
+		active++
+		mountBase := mp.base
+
+		go func() {
+			for e := range ch {
+				if mountBase != "" {
+					e.Key = mountBase + "/" + e.Key
+				}
+				select {
+				case out <- e:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	if active == 0 {
+		close(out)
+		return nil, ErrNotSupported
+	}
+
+	return out, nil
 }

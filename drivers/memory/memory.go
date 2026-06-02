@@ -9,8 +9,9 @@ import (
 )
 
 type Driver struct {
-	mu    sync.RWMutex
-	store map[string]*storage.Item
+	mu       sync.RWMutex
+	store    map[string]*storage.Item
+	watchers []chan storage.WatchEvent
 }
 
 func New() *Driver {
@@ -38,6 +39,7 @@ func (d *Driver) Set(_ context.Context, key string, value []byte, meta storage.M
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.store[key] = &storage.Item{Value: value, Meta: meta}
+	d.notify(storage.WatchEvent{Event: "update", Key: key})
 	return nil
 }
 
@@ -45,6 +47,7 @@ func (d *Driver) Del(_ context.Context, key string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.store, key)
+	d.notify(storage.WatchEvent{Event: "remove", Key: key})
 	return nil
 }
 
@@ -66,6 +69,7 @@ func (d *Driver) Clear(_ context.Context, base string) error {
 	for k := range d.store {
 		if base == "" || strings.HasPrefix(k, base) {
 			delete(d.store, k)
+			d.notify(storage.WatchEvent{Event: "remove", Key: k})
 		}
 	}
 	return nil
@@ -73,6 +77,33 @@ func (d *Driver) Clear(_ context.Context, base string) error {
 
 func (d *Driver) Close() error { return nil }
 
-func (d *Driver) Watch(_ context.Context) (<-chan storage.WatchEvent, error) {
-	return nil, storage.ErrNotSupported // todo
+func (d *Driver) Watch(ctx context.Context) (<-chan storage.WatchEvent, error) {
+	ch := make(chan storage.WatchEvent, 16)
+
+	d.mu.Lock()
+	d.watchers = append(d.watchers, ch)
+	d.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		d.mu.Lock()
+		for i, w := range d.watchers {
+			if w == ch {
+				d.watchers = append(d.watchers[:i], d.watchers[i+1:]...)
+				break
+			}
+		}
+		d.mu.Unlock()
+	}()
+
+	return ch, nil
+}
+
+func (d *Driver) notify(e storage.WatchEvent) {
+	for _, ch := range d.watchers {
+		select {
+		case ch <- e:
+		default: // drop if buffer full, never block
+		}
+	}
 }

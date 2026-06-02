@@ -19,6 +19,6 @@ type Driver interface {
 	Del(ctx context.Context, key string) error
 	Keys(ctx context.Context, base string) ([]string, error)
 	Clear(ctx context.Context, base string) error
-	Watch(ctx context.Context) (<-chan WatchEvent, error) // todo
+	Watch(ctx context.Context) (<-chan WatchEvent, error)
 	Close() error
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"codeberg.org/ungo/storage"
+	"github.com/fsnotify/fsnotify"
 )
 
 const metaSuffix = ".meta.json"
@@ -20,9 +21,12 @@ type Options struct {
 }
 
 type Driver struct {
-	root string
-	opts Options
-	mu   sync.RWMutex
+	root     string
+	opts     Options
+	mu       sync.RWMutex
+	watchMu  sync.Mutex
+	watcher  *fsnotify.Watcher
+	watchers []chan storage.WatchEvent
 }
 
 func New(root string, opts ...Options) *Driver {
@@ -149,19 +153,125 @@ func (d *Driver) Clear(_ context.Context, base string) error {
 	return os.RemoveAll(d.keyToPath(base))
 }
 
-func (d *Driver) Close() error { return nil }
-
-func (d *Driver) Watch(_ context.Context) (<-chan storage.WatchEvent, error) {
-	return nil, storage.ErrNotSupported // todo
+func (d *Driver) Close() error {
+	d.watchMu.Lock()
+	if d.watcher != nil {
+		d.watcher.Close()
+		d.watcher = nil
+	}
+	d.watchers = nil
+	d.watchMu.Unlock()
+	return nil
 }
 
-// keyToPath converts a storage key to an absolute file path.
+func (d *Driver) Watch(ctx context.Context) (<-chan storage.WatchEvent, error) {
+	ch := make(chan storage.WatchEvent, 16)
+
+	d.watchMu.Lock()
+	d.watchers = append(d.watchers, ch)
+
+	if d.watcher == nil {
+		w, err := fsnotify.NewWatcher()
+		if err != nil {
+			d.watchMu.Unlock()
+			return nil, err
+		}
+		d.watcher = w
+
+		os.MkdirAll(d.root, 0o755)
+
+		filepath.WalkDir(d.root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return filepath.SkipDir
+			}
+			if entry.IsDir() {
+				w.Add(path)
+			}
+			return nil
+		})
+
+		go d.watchLoop()
+	}
+	d.watchMu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		d.watchMu.Lock()
+		for i, w := range d.watchers {
+			if w == ch {
+				d.watchers = append(d.watchers[:i], d.watchers[i+1:]...)
+				break
+			}
+		}
+		d.watchMu.Unlock()
+	}()
+
+	return ch, nil
+}
+
+func (d *Driver) watchLoop() {
+	for {
+		select {
+		case event, ok := <-d.watcher.Events:
+			if !ok {
+				return
+			}
+			d.handleEvent(event)
+		case _, ok := <-d.watcher.Errors:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+func (d *Driver) handleEvent(event fsnotify.Event) {
+	name := event.Name
+
+	if isTempFile(name) || isMeta(name) {
+		return
+	}
+
+	if info, err := os.Stat(name); err == nil && info.IsDir() {
+		if event.Has(fsnotify.Create) {
+			d.watcher.Add(name)
+		}
+		return
+	}
+
+	key := d.pathToKey(name)
+
+	var e storage.WatchEvent
+	switch {
+	case event.Has(fsnotify.Create) || event.Has(fsnotify.Write):
+		e = storage.WatchEvent{Event: "update", Key: key}
+	case event.Has(fsnotify.Remove):
+		e = storage.WatchEvent{Event: "remove", Key: key}
+	case event.Has(fsnotify.Rename):
+		e = storage.WatchEvent{Event: "update", Key: key}
+	default:
+		return
+	}
+
+	d.watchMu.Lock()
+	for _, w := range d.watchers {
+		select {
+		case w <- e:
+		default:
+		}
+	}
+	d.watchMu.Unlock()
+}
+
+func isTempFile(name string) bool {
+	return strings.HasPrefix(filepath.Base(name), ".tmp-")
+}
+
 func (d *Driver) keyToPath(key string) string {
 	safe := filepath.Join(string(filepath.Separator), filepath.FromSlash(key))
 	return filepath.Join(d.root, safe)
 }
 
-// pathToKey is the inverse: strips root prefix and converts to forward-slash key.
 func (d *Driver) pathToKey(path string) string {
 	rel, _ := filepath.Rel(d.root, path)
 	return filepath.ToSlash(rel)
@@ -171,7 +281,6 @@ func metaPath(valuePath string) string {
 	return valuePath + metaSuffix
 }
 
-// isMeta reports whether a path is a sidecar meta file
 func isMeta(path string) bool {
 	return strings.HasSuffix(path, metaSuffix)
 }
